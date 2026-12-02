@@ -1,8 +1,11 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use datafusion::arrow::array::{Array, ArrayRef, DictionaryArray, RecordBatch};
-use datafusion::arrow::datatypes::{Field, Int64Type, Int8Type, Schema};
+use datafusion::arrow::array::{
+    Array, ArrayRef, DictionaryArray, Int32Array, Int64Array, RecordBatch, StringArray, StringViewArray, UInt8Array,
+};
+use datafusion::arrow::compute::cast;
+use datafusion::arrow::datatypes::{Field, Int32Type, Int64Type, Int8Type, Schema, UInt8Type};
 use datafusion::arrow::{array::StringDictionaryBuilder, datatypes::DataType};
 use datafusion::assert_batches_eq;
 use datafusion::common::ScalarValue;
@@ -11,7 +14,7 @@ use datafusion::logical_expr::{ColumnarValue, ScalarFunctionArgs};
 use datafusion::prelude::SessionContext;
 use datafusion_functions_json::json_field_metadata;
 use datafusion_functions_json::udfs::json_get_str_udf;
-use utils::{create_context, display_val, logical_plan, run_query, run_query_params};
+use utils::{create_context, display_rows, display_val, logical_plan, run_query, run_query_params};
 
 use crate::utils::{for_all_json_datatypes, run_query_datatype};
 
@@ -163,6 +166,56 @@ async fn test_json_get_array_with_path() {
 }
 
 #[tokio::test]
+async fn test_json_get_array_all_datatypes() {
+    for_all_json_datatypes(async |dt| {
+        // no path argument: the whole document is the array
+        let batches = run_query_datatype("select json_get_array(json_data) from test where name='list_foo'", dt)
+            .await
+            .unwrap();
+        let (value_type, value_repr) = display_val(batches).await;
+        assert!(
+            matches!(value_type, DataType::List(_)),
+            "unexpected type {value_type} for {dt}"
+        );
+        assert_eq!(value_repr, r#"["foo"]"#, "unexpected value for {dt}");
+
+        // with a path argument
+        let batches = run_query_datatype(
+            "select json_get_array(json_data, 'foo') from test where name='object_foo_array'",
+            dt,
+        )
+        .await
+        .unwrap();
+        let (value_type, value_repr) = display_val(batches).await;
+        assert!(
+            matches!(value_type, DataType::List(_)),
+            "unexpected type {value_type} for {dt}"
+        );
+        assert_eq!(value_repr, "[1]", "unexpected value for {dt}");
+
+        // documents which are not arrays (or not JSON at all) come back as null
+        let expected = [
+            "+------------------+--------------------------------------------+",
+            "| name             | json_get_array(test.json_data,Utf8(\"foo\")) |",
+            "+------------------+--------------------------------------------+",
+            "| object_foo       |                                            |",
+            "| object_foo_array | [1]                                        |",
+            "| object_foo_obj   |                                            |",
+            "| object_foo_null  |                                            |",
+            "| object_bar       |                                            |",
+            "| list_foo         |                                            |",
+            "| invalid_json     |                                            |",
+            "+------------------+--------------------------------------------+",
+        ];
+        let batches = run_query_datatype("select name, json_get_array(json_data, 'foo') from test", dt)
+            .await
+            .unwrap();
+        assert_batches_eq!(expected, &batches);
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn test_json_get_array_inner_field_json_metadata() {
     let sql = r#"select json_get_array('[{"a": 1}, {"b": 2}]') as v"#;
     let batches = run_query(sql).await.unwrap();
@@ -184,12 +237,11 @@ async fn test_json_get_array_inner_field_json_metadata() {
     assert_json_field_metadata(produced_inner.metadata());
 }
 
-fn assert_json_field_metadata(metadata: &HashMap<String, String>) {
-    assert_eq!(
-        metadata.get("ARROW:extension:name").map(String::as_str),
-        Some("arrow.json")
-    );
-    assert_eq!(metadata.get("ARROW:extension:metadata").map(String::as_str), Some("{}"));
+// Takes an iterator so it accepts both arrow 59's `&HashMap` and arrow 60's `&Metadata`.
+fn assert_json_field_metadata<'a>(metadata: impl IntoIterator<Item = (&'a String, &'a String)>) {
+    let metadata: HashMap<&str, &str> = metadata.into_iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    assert_eq!(metadata.get("ARROW:extension:name"), Some(&"arrow.json"));
+    assert_eq!(metadata.get("ARROW:extension:metadata"), Some(&"{}"));
 }
 
 #[tokio::test]
@@ -227,8 +279,8 @@ async fn test_json_get_cast_equals() {
         "| name             | json_get(test.json_data,Utf8(\"foo\")) = Utf8(\"abc\") |",
         "+------------------+----------------------------------------------------+",
         "| object_foo       | true                                               |",
-        "| object_foo_array |                                                    |",
-        "| object_foo_obj   |                                                    |",
+        "| object_foo_array | false                                              |",
+        "| object_foo_obj   | false                                              |",
         "| object_foo_null  |                                                    |",
         "| object_bar       |                                                    |",
         "| list_foo         |                                                    |",
@@ -312,13 +364,13 @@ async fn test_json_get_str_null() {
 #[tokio::test]
 async fn test_json_get_no_path() {
     let batches = run_query(r#"select json_get('"foo"')::string"#).await.unwrap();
-    assert_eq!(display_val(batches).await, (DataType::Utf8, "foo".to_string()));
+    assert_eq!(display_val(batches).await, (DataType::Utf8View, "foo".to_string()));
 
     let batches = run_query(r"select json_get('123')::int").await.unwrap();
-    assert_eq!(display_val(batches).await, (DataType::Int64, "123".to_string()));
+    assert_eq!(display_val(batches).await, (DataType::Int32, "123".to_string()));
 
     let batches = run_query(r"select json_get('true')::int").await.unwrap();
-    assert_eq!(display_val(batches).await, (DataType::Int64, String::new()));
+    assert_eq!(display_val(batches).await, (DataType::Int32, String::new()));
 }
 
 #[tokio::test]
@@ -352,6 +404,50 @@ async fn test_json_get_int_string_parse() {
         .await
         .unwrap();
     assert_eq!(display_val(batches).await, (DataType::Int64, String::new()));
+}
+
+/// A JSON float with an integral value reads as that integer. A fractional value, a value outside
+/// the `i64` range, and everything else that is not an integer stay NULL.
+#[tokio::test]
+async fn test_json_get_int_integral_float() {
+    let cases = [
+        ("1.0", "1"),
+        ("-2.0", "-2"),
+        ("-0.0", "0"),
+        ("2e3", "2000"),
+        ("1.5E1", "15"),
+        ("-9.2233720368547748e18", "-9223372036854774784"),
+        ("1.5", ""),
+        ("-0.5", ""),
+        ("1e300", ""),
+        // rounds to 2^63, one past `i64::MAX`
+        ("9.223372036854776e18", ""),
+        // decoded by jiter as a `BigInt`, outside the `i64` range
+        ("123456789012345678901234567890", ""),
+        // unchanged: integers and numeric strings
+        ("42", "42"),
+        ("-9223372036854775808", "-9223372036854775808"),
+        (r#""42""#, "42"),
+        (r#""1.0""#, ""),
+        ("true", ""),
+        ("null", ""),
+        ("[1.0]", ""),
+    ];
+    for (value, want) in cases {
+        let doc = format!(r#"{{"foo": {value}}}"#);
+        for sql in [
+            format!("select json_get_int('{doc}', 'foo')"),
+            format!("select cast(json_get('{doc}', 'foo') as bigint)"),
+            format!("select ('{doc}' -> 'foo')::bigint"),
+        ] {
+            let batches = run_query(&sql).await.unwrap();
+            assert_eq!(display_val(batches).await, (DataType::Int64, want.to_string()), "{sql}");
+        }
+    }
+
+    // a narrowing cast still applies on top of the integer
+    let batches = run_query(r#"select ('{"foo": 7.0}' -> 'foo')::int"#).await.unwrap();
+    assert_eq!(display_val(batches).await, (DataType::Int32, "7".to_string()));
 }
 
 #[tokio::test]
@@ -398,11 +494,15 @@ async fn test_json_get_out_of_range_int() {
     // casts of the null union stay null rather than erroring
     let sql = r#"select json_get('{"foo": 18446744073709551615}', 'foo')::int"#;
     let batches = run_query(sql).await.unwrap();
-    assert_eq!(display_val(batches).await, (DataType::Int64, String::new()));
+    assert_eq!(display_val(batches).await, (DataType::Int32, String::new()));
 
+    // a string cast reads the number's JSON text, so it keeps the digits
     let sql = r#"select json_get('{"foo": 18446744073709551615}', 'foo')::string"#;
     let batches = run_query(sql).await.unwrap();
-    assert_eq!(display_val(batches).await, (DataType::Utf8, String::new()));
+    assert_eq!(
+        display_val(batches).await,
+        (DataType::Utf8View, "18446744073709551615".to_string())
+    );
 }
 
 #[tokio::test]
@@ -524,19 +624,19 @@ async fn test_json_get_path() {
 async fn test_json_get_cast_int() {
     let sql = r#"select json_get('{"foo": 42}', 'foo')::int"#;
     let batches = run_query(sql).await.unwrap();
-    assert_eq!(display_val(batches).await, (DataType::Int64, "42".to_string()));
+    assert_eq!(display_val(batches).await, (DataType::Int32, "42".to_string()));
 
     // floats not allowed
     let sql = r#"select json_get('{"foo": 4.2}', 'foo')::int"#;
     let batches = run_query(sql).await.unwrap();
-    assert_eq!(display_val(batches).await, (DataType::Int64, String::new()));
+    assert_eq!(display_val(batches).await, (DataType::Int32, String::new()));
 }
 
 #[tokio::test]
 async fn test_json_get_cast_int_path() {
     let sql = r#"select json_get('{"foo": [null, {"x": false, "bar": 73}}', 'foo', 1, 'bar')::int"#;
     let batches = run_query(sql).await.unwrap();
-    assert_eq!(display_val(batches).await, (DataType::Int64, "73".to_string()));
+    assert_eq!(display_val(batches).await, (DataType::Int32, "73".to_string()));
 }
 
 #[tokio::test]
@@ -579,14 +679,17 @@ async fn test_json_get_float() {
 async fn test_json_get_cast_float() {
     let sql = r#"select json_get('{"foo": 4.2e2}', 'foo')::float"#;
     let batches = run_query(sql).await.unwrap();
-    assert_eq!(display_val(batches).await, (DataType::Float64, "420.0".to_string()));
+    assert_eq!(display_val(batches).await, (DataType::Float32, "420.0".to_string()));
 }
 
 #[tokio::test]
 async fn test_json_get_cast_numeric() {
     let sql = r#"select json_get('{"foo": 4.2e2}', 'foo')::numeric"#;
     let batches = run_query(sql).await.unwrap();
-    assert_eq!(display_val(batches).await, (DataType::Float64, "420.0".to_string()));
+    assert_eq!(
+        display_val(batches).await,
+        (DataType::Decimal128(38, 10), "420.0000000000".to_string())
+    );
 }
 
 #[tokio::test]
@@ -1214,7 +1317,7 @@ async fn test_json_get_int_unnest() {
 async fn test_plan_json_get_int_unnest() {
     let sql = "explain select json_get(json_get(json_data, 'foo'), 0)::int v from test";
     let expected = [
-        "Projection: json_get_int(test.json_data, Utf8(\"foo\"), Int64(0)) AS v",
+        "Projection: CAST(json_get_int(test.json_data, Utf8(\"foo\"), Int64(0)) AS Int32) AS v",
         "  TableScan: test projection=[json_data]",
     ];
 
@@ -1438,7 +1541,7 @@ async fn test_arrow_cast_int() {
     for_all_json_datatypes(async |dt| {
         let batches = run_query_datatype(sql, dt).await.unwrap();
         assert_batches_eq!(expected, &batches);
-        assert_eq!(display_val(batches).await, (DataType::Int64, "42".to_string()));
+        assert_eq!(display_val(batches).await, (DataType::Int32, "42".to_string()));
     })
     .await;
 }
@@ -1448,7 +1551,87 @@ async fn test_plan_arrow_cast_int() {
     let lines = logical_plan(r"explain select (json_data->'foo')::int from test").await;
 
     let expected = [
+        "Projection: CAST(json_get_int(test.json_data, Utf8(\"foo\")) AS Int32) AS json_data -> 'foo'",
+        "  TableScan: test projection=[json_data]",
+    ];
+
+    assert_eq!(lines, expected);
+}
+
+#[tokio::test]
+async fn test_plan_try_cast_int() {
+    let lines = logical_plan(r"explain select try_cast((json_data->'foo') as bigint) from test").await;
+
+    let expected = [
         "Projection: json_get_int(test.json_data, Utf8(\"foo\")) AS json_data -> 'foo'",
+        "  TableScan: test projection=[json_data]",
+    ];
+
+    assert_eq!(lines, expected);
+}
+
+#[tokio::test]
+async fn test_try_cast_int() {
+    let sql = r#"select try_cast(('{"foo": 42}'->'foo') as bigint)"#;
+    let batches = run_query(sql).await.unwrap();
+    assert_eq!(display_val(batches).await, (DataType::Int64, "42".to_string()));
+}
+
+#[tokio::test]
+async fn test_try_cast_wrong_type_is_null() {
+    // json_get_int yields NULL for a value that is not an integer, which is what TRY_CAST asks for
+    let sql = r#"select try_cast(('{"foo": "not an int"}'->'foo') as bigint)"#;
+    let batches = run_query(sql).await.unwrap();
+    assert_eq!(display_val(batches).await, (DataType::Int64, String::new()));
+}
+
+#[tokio::test]
+async fn test_plan_arrow_cast_fn_int() {
+    let lines = logical_plan(r"explain select arrow_cast((json_data->'foo'), 'Int64') from test").await;
+
+    let expected = [
+        "Projection: json_get_int(test.json_data, Utf8(\"foo\")) AS arrow_cast(json_data -> 'foo',Utf8(\"Int64\"))",
+        "  TableScan: test projection=[json_data]",
+    ];
+
+    assert_eq!(lines, expected);
+}
+
+#[tokio::test]
+async fn test_plan_arrow_try_cast_fn_int() {
+    let lines = logical_plan(r"explain select arrow_try_cast((json_data->'foo'), 'Int64') from test").await;
+
+    let expected = [
+        "Projection: json_get_int(test.json_data, Utf8(\"foo\")) AS arrow_try_cast(json_data -> 'foo',Utf8(\"Int64\"))",
+        "  TableScan: test projection=[json_data]",
+    ];
+
+    assert_eq!(lines, expected);
+}
+
+#[tokio::test]
+async fn test_arrow_cast_fn_int() {
+    let sql = r#"select arrow_cast(('{"foo": 42}'->'foo'), 'Int64')"#;
+    let batches = run_query(sql).await.unwrap();
+    assert_eq!(display_val(batches).await, (DataType::Int64, "42".to_string()));
+}
+
+#[tokio::test]
+async fn test_arrow_try_cast_fn_str() {
+    let sql = r#"select arrow_try_cast(('{"foo": "bar"}'->'foo'), 'Utf8')"#;
+    let batches = run_query(sql).await.unwrap();
+    assert_eq!(display_val(batches).await, (DataType::Utf8, "bar".to_string()));
+}
+
+/// `arrow_cast` names an exact Arrow type. A type no accessor returns exactly is still folded, so
+/// the union is not materialized, but the cast to that type is kept so the output type is the one
+/// that was named.
+#[tokio::test]
+async fn test_plan_arrow_cast_fn_narrowing_type_keeps_cast() {
+    let lines = logical_plan(r"explain select arrow_cast((json_data->'foo'), 'Int32') from test").await;
+
+    let expected = [
+        "Projection: CAST(json_get_int(test.json_data, Utf8(\"foo\")) AS Int32) AS arrow_cast(json_data -> 'foo',Utf8(\"Int32\"))",
         "  TableScan: test projection=[json_data]",
     ];
 
@@ -1575,7 +1758,7 @@ async fn test_plan_arrow_double_nested_cast() {
     let lines = logical_plan(r"explain select (json_data->'foo'->0)::int from test").await;
 
     let expected = [
-        "Projection: json_get_int(test.json_data, Utf8(\"foo\"), Int64(0)) AS json_data -> 'foo' -> 0",
+        "Projection: CAST(json_get_int(test.json_data, Utf8(\"foo\"), Int64(0)) AS Int32) AS json_data -> 'foo' -> 0",
         "  TableScan: test projection=[json_data]",
     ];
 
@@ -1610,9 +1793,11 @@ async fn test_double_arrow_double_nested_cast() {
 async fn test_plan_double_arrow_double_nested_cast() {
     let lines = logical_plan(r"explain select (json_data->>'foo'->>0)::int from test").await;
 
-    // NB: json_as_text(..)::int is NOT the same as `json_get_int(..)`, hence the cast is not rewritten
+    // NB: json_as_text(..)::int is NOT the same as `json_get_int(..)`, hence the cast is not rewritten.
+    // The cast is planned around the aliased `->>`, so the alias, and with it the column name, is
+    // inside the cast.
     let expected = [
-        "Projection: CAST(json_as_text(json_as_text(test.json_data, Utf8(\"foo\")), Int64(0)) AS Int32) AS json_data ->> 'foo' ->> 0",
+        "Projection: CAST(json_as_text(json_as_text(test.json_data, Utf8(\"foo\")), Int64(0)) AS json_data ->> 'foo' ->> 0 AS Int32)",
         "  TableScan: test projection=[json_data]",
     ];
 
@@ -1974,6 +2159,179 @@ async fn test_dict_get_no_null_values() {
     }
 }
 
+/// As above, for a column path, which goes through `invoke_array_array`.
+#[tokio::test]
+async fn test_dict_column_path_no_null_values() {
+    let sql = "select json_as_text(json_data, str_key2) v from dicts";
+    #[rustfmt::skip]
+    let expected = [
+        "+---+",
+        "| v |",
+        "+---+",
+        "|   |",
+        "|   |",
+        "| 1 |",
+        "| 2 |",
+        "+---+",
+    ];
+    let batches = run_query(sql).await.unwrap();
+    assert_batches_eq!(expected, &batches);
+    for batch in batches {
+        check_for_null_dictionary_values(batch.column(0).as_ref());
+    }
+}
+
+/// A dictionary JSON column of every string value type, with a column path.
+#[tokio::test]
+async fn test_dict_value_types_column_path() {
+    for value_type in ["Utf8", "LargeUtf8", "Utf8View"] {
+        let sql = format!(
+            "select json_as_text(arrow_cast(json_data, 'Dictionary(Int32, {value_type})'), str_key) v from other"
+        );
+        let batches = run_query(&sql).await.unwrap();
+        assert_eq!(
+            display_rows(&batches),
+            (
+                DataType::Dictionary(Box::new(DataType::Int64), Box::new(DataType::Utf8)),
+                vec!["42".to_string(), String::new(), String::new(), String::new()]
+            ),
+            "{sql}"
+        );
+        for batch in &batches {
+            check_for_null_dictionary_values(batch.column(0).as_ref());
+        }
+    }
+}
+
+/// With `varchar` planned as `Utf8`, `json_get(..)::varchar` folds to `json_as_text` and drops the
+/// cast, since `json_as_text` returns `Utf8` too. For a dictionary JSON argument it returns
+/// `Dictionary(Int64, Utf8)`, so there the cast has to stay.
+#[tokio::test]
+async fn test_cast_json_get_dict_to_utf8() {
+    let config = datafusion::prelude::SessionConfig::new()
+        .set_str("datafusion.sql_parser.dialect", "postgres")
+        .set_bool("datafusion.sql_parser.map_string_types_to_utf8view", false);
+    let mut ctx = SessionContext::new_with_config(config);
+    datafusion_functions_json::register_all(&mut ctx).unwrap();
+
+    let doc = r#"'{"c": "y"}'"#;
+    for json in [
+        doc.to_string(),
+        format!("arrow_cast({doc}, 'Dictionary(Int32, Utf8)')"),
+        format!("arrow_cast(unnest([{doc}]), 'Dictionary(Int32, Utf8)')"),
+    ] {
+        let sql = format!("select cast(json_get({json}, 'c') as varchar)");
+        let batches = ctx.sql(&sql).await.unwrap().collect().await.unwrap();
+        assert_eq!(display_val(batches).await, (DataType::Utf8, "y".to_string()), "{sql}");
+    }
+}
+
+/// A string cast of `json_get` reads any JSON value as text, as `->>` does: a string without its
+/// quotes, any other value as its JSON text, and a JSON null or a missing key as NULL.
+#[tokio::test]
+async fn test_cast_json_get_to_text() {
+    let docs = [
+        (r#"{"k": 1}"#, "1"),
+        (r#"{"k": -2.5e3}"#, "-2.5e3"),
+        (r#"{"k": true}"#, "true"),
+        (r#"{"k": "x\ny"}"#, "x\ny"),
+        (r#"{"k": null}"#, ""),
+        (r#"{"k": {"a": [1, "b"]}}"#, r#"{"a": [1, "b"]}"#),
+        (r#"{"k": [1, "x"]}"#, r#"[1, "x"]"#),
+        (r#"{"other": 1}"#, ""),
+    ];
+    let values = docs
+        .iter()
+        .map(|(doc, _)| format!("('{doc}')"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let want = docs.iter().map(|(_, text)| (*text).to_string()).collect::<Vec<_>>();
+
+    for json_type in ["Utf8", "LargeUtf8", "Utf8View", "Dictionary(Int32, Utf8)"] {
+        let json = format!("arrow_cast(j, '{json_type}')");
+        for expr in [
+            format!("({json} -> 'k')::text"),
+            format!("({json} -> 'k')::varchar"),
+            format!("cast(json_get({json}, 'k') as string)"),
+        ] {
+            let sql = format!("select {expr} from (values {values}) t(j)");
+            let batches = run_query(&sql).await.unwrap();
+            assert_eq!(display_rows(&batches), (DataType::Utf8View, want.clone()), "{sql}");
+        }
+    }
+
+    let plan = logical_plan(r"explain select (json_data -> 'foo')::text from test").await;
+    assert!(
+        plan[0].contains("CAST(json_as_text(test.json_data, Utf8(\"foo\")) AS Utf8View)"),
+        "{plan:?}"
+    );
+}
+
+/// A nested path is flattened into one call, and the string cast still folds to `json_as_text`.
+#[tokio::test]
+async fn test_cast_json_get_nested_to_text() {
+    let sql =
+        r#"select (j -> 'a' -> 'b')::text from (values ('{"a": {"b": 2}}'), ('{"a": {"b": [3]}}'), ('{"a": 4}')) t(j)"#;
+    let batches = run_query(sql).await.unwrap();
+    assert_eq!(
+        display_rows(&batches),
+        (
+            DataType::Utf8View,
+            vec!["2".to_string(), "[3]".to_string(), String::new()]
+        )
+    );
+
+    let plan = logical_plan(r"explain select (json_data -> 'foo' -> 'bar')::text from test").await;
+    assert!(
+        plan[0].contains("CAST(json_as_text(test.json_data, Utf8(\"foo\"), Utf8(\"bar\")) AS Utf8View)"),
+        "{plan:?}"
+    );
+}
+
+/// Every string cast target folds to `json_as_text`, and the result has the type that was asked
+/// for. `json_as_text` returns `Utf8`, or `Dictionary(Int64, Utf8)` for a dictionary JSON argument,
+/// so only `Utf8` over a plain string drops the cast.
+#[tokio::test]
+async fn test_cast_json_get_to_every_string_type() {
+    use datafusion::logical_expr::{cast as cast_expr, col, lit};
+    use datafusion_functions_json::udfs::json_get_udf;
+
+    let ctx = create_context().await.unwrap();
+    let docs = StringArray::from(vec![r#"{"k": 42}"#, r#"{"k": "x"}"#, r#"{"k": [1]}"#, r#"{"k": null}"#]);
+    let want = vec!["42".to_string(), "x".to_string(), "[1]".to_string(), String::new()];
+    let dict_type = DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8));
+    let dict_docs = cast(&docs, &dict_type).unwrap();
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("j", DataType::Utf8, false),
+        Field::new("d", dict_type, false),
+    ]));
+    let batch = RecordBatch::try_new(schema, vec![Arc::new(docs), dict_docs]).unwrap();
+
+    for target in [DataType::Utf8, DataType::Utf8View, DataType::LargeUtf8] {
+        for column in ["j", "d"] {
+            let expr = cast_expr(json_get_udf().call(vec![col(column), lit("k")]), target.clone()).alias("v");
+            let df = ctx.read_batch(batch.clone()).unwrap().select(vec![expr]).unwrap();
+
+            let plan = df.clone().into_optimized_plan().unwrap().display_indent().to_string();
+            assert!(plan.contains("json_as_text("), "{target} {column}\n{plan}");
+            assert!(!plan.contains("json_get("), "{target} {column}\n{plan}");
+            let keeps_cast = plan.contains("CAST(json_as_text(");
+            assert_eq!(
+                keeps_cast,
+                !(target == DataType::Utf8 && column == "j"),
+                "{target} {column}\n{plan}"
+            );
+
+            let batches = df.collect().await.unwrap();
+            assert_eq!(
+                display_rows(&batches),
+                (target.clone(), want.clone()),
+                "{target} {column}"
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn test_dict_haystack_filter() {
     let sql = "select json_data v from dicts where json_get(json_data, 'foo') is not null";
@@ -2095,6 +2453,179 @@ async fn test_dict_get_int() {
         assert_batches_eq!(expected, &batches);
     })
     .await;
+}
+
+#[tokio::test]
+async fn test_dict_get_array() {
+    // both calls take a column path, so both go through `invoke_array_array` with a dictionary
+    // JSON argument; `json_get_array` does not re-wrap its result, so the output is a plain list
+    let sql = "select json_get_array(json_get_json(json_data, str_key1), str_key2) v from dicts";
+    #[rustfmt::skip]
+    let expected = [
+        "+-----+",
+        "| v   |",
+        "+-----+",
+        "| [0] |",
+        "|     |",
+        "|     |",
+        "|     |",
+        "+-----+",
+    ];
+
+    for_all_json_datatypes(async |dt| {
+        let batches = run_query_datatype(sql, dt).await.unwrap();
+        let value_type = batches[0].schema().field(0).data_type().clone();
+        assert!(
+            matches!(value_type, DataType::List(_)),
+            "unexpected type {value_type} for {dt}"
+        );
+        assert_batches_eq!(expected, &batches);
+    })
+    .await;
+}
+
+/// Table `t` with a `Dictionary(key_type, Utf8View)` JSON column `j`, and path columns: `k` a
+/// `Utf8` key, `kv` the same key as a `Dictionary(UInt8, Utf8View)`, `i` an `Int64` index and
+/// `id` the same index as a `Dictionary(UInt8, Int64)`.
+async fn build_dict_view_schema(key_type: &DataType) -> SessionContext {
+    let docs = StringViewArray::from(vec![
+        r#"{"a": "x", "b": 1, "c": [1, 2], "d": {"e": null}}"#,
+        r#"[true, 2.5, "y"]"#,
+        "not json",
+    ]);
+    // rows share documents and the last is null, so the keys are not just `0..len`
+    let doc_keys = Int32Array::from(vec![
+        Some(0),
+        Some(0),
+        Some(0),
+        Some(0),
+        Some(1),
+        Some(1),
+        Some(2),
+        None,
+    ]);
+    let json = DictionaryArray::<Int32Type>::new(doc_keys, Arc::new(docs));
+    let json = cast(
+        &json,
+        &DataType::Dictionary(Box::new(key_type.clone()), Box::new(DataType::Utf8View)),
+    )
+    .unwrap();
+
+    let str_keys = ["a", "b", "c", "d", "a", "a", "a", "a"];
+    let view_keys = DictionaryArray::<UInt8Type>::new(
+        UInt8Array::from(vec![0, 1, 2, 3, 0, 0, 0, 0]),
+        Arc::new(StringViewArray::from(vec!["a", "b", "c", "d"])),
+    );
+    let int_keys = Int64Array::from(vec![0, 0, 0, 0, 0, 1, 0, 0]);
+    let dict_int_keys = DictionaryArray::<UInt8Type>::new(
+        UInt8Array::from(vec![0, 0, 0, 0, 0, 1, 0, 0]),
+        Arc::new(Int64Array::from(vec![0, 1])),
+    );
+
+    let batch = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![
+            Field::new("j", json.data_type().clone(), true),
+            Field::new("k", DataType::Utf8, false),
+            Field::new("kv", view_keys.data_type().clone(), false),
+            Field::new("i", DataType::Int64, false),
+            Field::new("id", dict_int_keys.data_type().clone(), false),
+        ])),
+        vec![
+            json,
+            Arc::new(StringArray::from(str_keys.to_vec())),
+            Arc::new(view_keys),
+            Arc::new(int_keys),
+            Arc::new(dict_int_keys),
+        ],
+    )
+    .unwrap();
+
+    let ctx = create_context().await.unwrap();
+    ctx.register_batch("t", batch).unwrap();
+    ctx
+}
+
+/// A column path takes `invoke_array_array`, which has a branch per dictionary value type,
+/// where a literal path takes `invoke_array_scalars`; this covers `Utf8View` values across key
+/// types and path column encodings, and checks which functions keep the dictionary encoding.
+#[tokio::test]
+async fn test_dict_view_json_column_path() {
+    let keyed = "select json_get(j, k) get, json_get_str(j, k) str, json_get_int(j, kv) int, \
+        json_get_json(j, kv) json, json_as_text(j, k) text, json_contains(j, kv) contains from t";
+    let keyed_expected = [
+        "+----------------------+-----+-----+-------------+-------------+----------+",
+        "| get                  | str | int | json        | text        | contains |",
+        "+----------------------+-----+-----+-------------+-------------+----------+",
+        "| {str=x}              | x   |     | \"x\"         | x           | true     |",
+        "| {int=1}              |     | 1   | 1           | 1           | true     |",
+        "| {array=[1, 2]}       |     |     | [1, 2]      | [1, 2]      | true     |",
+        "| {object={\"e\": null}} |     |     | {\"e\": null} | {\"e\": null} | true     |",
+        "|                      |     |     |             |             | false    |",
+        "|                      |     |     |             |             | false    |",
+        "|                      |     |     |             |             | false    |",
+        "|                      |     |     |             |             | false    |",
+        "+----------------------+-----+-----+-------------+-------------+----------+",
+    ];
+    let containers = "select json_get_array(j, k) arr, json_length(j, kv) len, json_object_keys(j, k) keys, \
+        json_get_bool(j, i) bool, json_get_float(j, id) float, json_as_text(j, id) text_i from t";
+    let containers_expected = [
+        "+--------+-----+------+------+-------+--------+",
+        "| arr    | len | keys | bool | float | text_i |",
+        "+--------+-----+------+------+-------+--------+",
+        "|        |     |      |      |       |        |",
+        "|        |     |      |      |       |        |",
+        "| [1, 2] | 2   |      |      |       |        |",
+        "|        | 1   | [e]  |      |       |        |",
+        "|        |     |      | true |       | true   |",
+        "|        |     |      |      | 2.5   | 2.5    |",
+        "|        |     |      |      |       |        |",
+        "|        |     |      |      |       |        |",
+        "+--------+-----+------+------+-------+--------+",
+    ];
+    // the functions whose `InvokeResult` sets `ACCEPT_DICT_RETURN`
+    let dict_columns = ["get", "str", "json", "text", "keys", "text_i"];
+
+    for key_type in [DataType::Int8, DataType::UInt16, DataType::Int32, DataType::UInt64] {
+        let ctx = build_dict_view_schema(&key_type).await;
+        for (sql, expected) in [(keyed, &keyed_expected), (containers, &containers_expected)] {
+            let batches = ctx.sql(sql).await.unwrap().collect().await.unwrap();
+            assert_batches_eq!(expected, &batches);
+            for (field, column) in batches[0].schema().fields().iter().zip(batches[0].columns()) {
+                let is_dict = matches!(field.data_type(), DataType::Dictionary(key, _) if **key == DataType::Int64);
+                assert_eq!(
+                    is_dict,
+                    dict_columns.contains(&field.name().as_str()),
+                    "unexpected type {} for {} with {key_type} keys",
+                    field.data_type(),
+                    field.name(),
+                );
+                if is_dict {
+                    check_for_null_dictionary_values(column.as_ref());
+                }
+            }
+        }
+    }
+}
+
+/// A dictionary-encoded literal path is a `ScalarValue::Dictionary`, which `scalar_path` has to
+/// unwrap for an integer index just as for a string key.
+#[tokio::test]
+async fn test_dict_scalar_path() {
+    let cases = [
+        (r#"'{"a": 20}'"#, "arrow_cast('a', 'Dictionary(Int32, Utf8View)')"),
+        ("'[10, 20]'", "arrow_cast(1, 'Dictionary(Int32, Int64)')"),
+        ("'[10, 20]'", "arrow_cast(1, 'Dictionary(Int32, UInt64)')"),
+    ];
+    for (doc, path) in cases {
+        // a literal document is const-evaluated, a column is not
+        for sql in [
+            format!("select json_get_int({doc}, {path})"),
+            format!("select json_get_int(j, {path}) from (select unnest([{doc}]) as j)"),
+        ] {
+            let batches = run_query(&sql).await.unwrap();
+            assert_eq!(display_val(batches).await, (DataType::Int64, "20".to_string()), "{sql}");
+        }
+    }
 }
 
 async fn build_dict_schema() -> SessionContext {
@@ -2386,6 +2917,54 @@ FROM json_columns, attr_names
 
     let batches = run_query(sql).await.unwrap();
     assert_batches_eq!(expected, &batches);
+}
+
+/// A dictionary-encoded JSON literal goes through the scalar paths of `invoke` — scalar/scalar
+/// for a literal path, scalar/array for a column path. For the functions whose result keeps the
+/// dictionary encoding of their input, those paths have to wrap their result just as the array
+/// paths do, or it disagrees with the type `return_type` declared.
+#[tokio::test]
+async fn test_dict_scalar_json() {
+    let doc = r#"'{"a": {"b": "x"}, "c": "y"}'"#;
+    let dict_doc = format!("arrow_cast({doc}, 'Dictionary(Int32, Utf8)')");
+    let cases = [
+        ("json_get", "a", r#"{object={"b": "x"}}"#),
+        ("json_get_str", "c", "y"),
+        ("json_get_json", "a", r#"{"b": "x"}"#),
+        ("json_as_text", "c", "y"),
+        ("json_object_keys", "a", "[b]"),
+    ];
+
+    for (func, key, expected) in cases {
+        // the same call on a plain literal gives the type the dictionary wraps
+        let (value_type, _) = display_val(run_query(&format!("select {func}({doc}, '{key}')")).await.unwrap()).await;
+        let dict_type = DataType::Dictionary(Box::new(DataType::Int64), Box::new(value_type));
+
+        let sql = format!("select {func}({dict_doc}, '{key}')");
+        let batches = run_query(&sql).await.unwrap();
+        check_for_null_dictionary_values(batches[0].column(0).as_ref());
+        assert_eq!(
+            display_val(batches).await,
+            (dict_type.clone(), expected.to_string()),
+            "{sql}"
+        );
+
+        let sql = format!("select {func}({dict_doc}, 'missing')");
+        let batches = run_query(&sql).await.unwrap();
+        check_for_null_dictionary_values(batches[0].column(0).as_ref());
+        assert_eq!(display_val(batches).await, (dict_type.clone(), String::new()), "{sql}");
+
+        let sql = format!("select {func}({dict_doc}, k) from (select unnest(['{key}', 'missing']) as k)");
+        let batches = run_query(&sql).await.unwrap();
+        assert_eq!(
+            display_rows(&batches),
+            (dict_type, vec![expected.to_string(), String::new()]),
+            "{sql}"
+        );
+        for batch in &batches {
+            check_for_null_dictionary_values(batch.column(0).as_ref());
+        }
+    }
 }
 
 // ============================================================================
@@ -3105,4 +3684,239 @@ async fn test_json_union_to_text_arms() {
     )
     .await;
     assert_eq!(repr, "true");
+}
+
+// `#>` and `#>>`, the postgres JSON path operators.
+//
+// `a #> array['x', 'y']` is `a -> 'x' -> 'y'`, and `a #>> array['x', 'y']` is `a -> 'x' ->> 'y'`.
+
+const NESTED: &str = r#"'{"a": {"b": {"c": "x"}}}'"#;
+
+#[tokio::test]
+async fn test_hash_long_arrow_path() {
+    let batches = run_query(&format!("select {NESTED} #>> array['a', 'b', 'c']"))
+        .await
+        .unwrap();
+    assert_eq!(display_val(batches).await, (DataType::Utf8, "x".to_string()));
+}
+
+#[tokio::test]
+async fn test_hash_long_arrow_single_element() {
+    let batches = run_query(&format!("select {NESTED} #>> array['a']")).await.unwrap();
+    assert_eq!(
+        display_val(batches).await,
+        (DataType::Utf8, r#"{"b": {"c": "x"}}"#.to_string())
+    );
+}
+
+#[tokio::test]
+async fn test_hash_arrow_path() {
+    // `#>` keeps the value as JSON, where `#>>` renders it as text
+    let batches = run_query(&format!("select {NESTED} #> array['a', 'b']")).await.unwrap();
+    assert_eq!(display_val(batches).await.1, r#"{object={"c": "x"}}"#);
+}
+
+#[tokio::test]
+async fn test_hash_long_arrow_cast_array() {
+    let sql = format!("select {NESTED} #>> array['a', 'b', 'c']::text[]");
+    let batches = run_query(&sql).await.unwrap();
+    assert_eq!(display_val(batches).await, (DataType::Utf8, "x".to_string()));
+}
+
+#[tokio::test]
+async fn test_hash_long_arrow_missing_path() {
+    // a missing path is null, never an error
+    let batches = run_query(&format!("select {NESTED} #>> array['nope', 'nope']"))
+        .await
+        .unwrap();
+    assert_eq!(display_val(batches).await, (DataType::Utf8, String::new()));
+}
+
+#[tokio::test]
+async fn test_hash_long_arrow_dotted_key() {
+    // a key containing dots is a single element
+    let sql = r#"select '{"code.file.path": "main.py"}' #>> array['code.file.path']"#;
+    let batches = run_query(sql).await.unwrap();
+    assert_eq!(display_val(batches).await, (DataType::Utf8, "main.py".to_string()));
+}
+
+#[tokio::test]
+async fn test_hash_arrow_equivalent_to_arrow_chain() {
+    let sql = format!("select ({NESTED} #>> array['a', 'b', 'c']) = ({NESTED} -> 'a' -> 'b' ->> 'c')");
+    let batches = run_query(&sql).await.unwrap();
+    assert_eq!(display_val(batches).await, (DataType::Boolean, "true".to_string()));
+}
+
+#[tokio::test]
+async fn test_hash_long_arrow_integer_list() {
+    // a list of integers is a path of indices; a list is homogeneous, so a mixed path spells
+    // its indices as text and relies on the index-or-key rule instead
+    let batches = run_query("select '[[1, 2], [3, 4]]' #>> array[1, 0]").await.unwrap();
+    assert_eq!(display_val(batches).await, (DataType::Utf8, "3".to_string()));
+
+    let batches = run_query("select '[[1, 2], [3, 4]]' #>> array[-1, -1]").await.unwrap();
+    assert_eq!(display_val(batches).await, (DataType::Utf8, "4".to_string()));
+
+    let sql = r#"select '{"a": [{"b": "x"}]}' #>> array['a', '0', 'b']"#;
+    let batches = run_query(sql).await.unwrap();
+    assert_eq!(display_val(batches).await, (DataType::Utf8, "x".to_string()));
+}
+
+#[tokio::test]
+async fn test_hash_long_arrow_null_element() {
+    // a null path element is null overall, as in postgres
+    let batches = run_query(&format!("select {NESTED} #>> array['a', null]"))
+        .await
+        .unwrap();
+    assert_eq!(display_val(batches).await, (DataType::Utf8, String::new()));
+}
+
+#[tokio::test]
+async fn test_hash_long_arrow_param() {
+    let params = || vec![ScalarValue::Utf8(Some("a".to_string()))];
+
+    // with a cast to `text[]`...
+    let sql = format!("select {NESTED} #>> array[$1]::text[]");
+    let batches = run_query_params(&sql, &DataType::Utf8View, params()).await.unwrap();
+    assert_eq!(
+        display_val(batches).await,
+        (DataType::Utf8, r#"{"b": {"c": "x"}}"#.to_string())
+    );
+
+    // ...and without it: the placeholder has no type until bound, and the list is accepted anyway
+    let sql = format!("select {NESTED} #>> array[$1]");
+    let batches = run_query_params(&sql, &DataType::Utf8View, params()).await.unwrap();
+    assert_eq!(
+        display_val(batches).await,
+        (DataType::Utf8, r#"{"b": {"c": "x"}}"#.to_string())
+    );
+
+    // mixed placeholders and literals
+    let sql = format!("select {NESTED} #>> array[$1, 'b', 'c']::text[]");
+    let batches = run_query_params(&sql, &DataType::Utf8View, params()).await.unwrap();
+    assert_eq!(display_val(batches).await, (DataType::Utf8, "x".to_string()));
+}
+
+#[tokio::test]
+async fn test_hash_long_arrow_list_param() {
+    // the whole path as one bound parameter
+    let sql = format!("select {NESTED} #>> $1::text[]");
+    let path = ScalarValue::List(ScalarValue::new_list_nullable(
+        &[
+            ScalarValue::Utf8(Some("a".to_string())),
+            ScalarValue::Utf8(Some("b".to_string())),
+        ],
+        &DataType::Utf8,
+    ));
+    let batches = run_query_params(&sql, &DataType::Utf8View, vec![path]).await.unwrap();
+    assert_eq!(
+        display_val(batches).await,
+        (DataType::Utf8, r#"{"c": "x"}"#.to_string())
+    );
+}
+
+#[tokio::test]
+async fn test_json_as_text_list_path() {
+    // the list form is a property of the functions, not just the operators
+    let sql = r#"select json_as_text('{"a": {"b": 1}}', array['a', 'b'])"#;
+    let batches = run_query(sql).await.unwrap();
+    assert_eq!(display_val(batches).await, (DataType::Utf8, "1".to_string()));
+}
+
+#[tokio::test]
+async fn test_hash_long_arrow_list_column() {
+    // a list-valued column is one path per row, which is not supported
+    let err = run_query("select json_data #>> array[name] from test")
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .starts_with("Execution error: unexpected second argument type, expected string or int array, got List"),
+        "{err}"
+    );
+}
+
+#[tokio::test]
+async fn test_plan_hash_long_arrow() {
+    // the path is passed through whole, and DataFusion folds a constant array into a list literal
+    let lines = logical_plan(r"explain select json_data #>> array['a', 'b']::text[] from test").await;
+    assert_eq!(
+        lines,
+        [
+            "Projection: json_as_text(test.json_data, List([a, b])) AS json_data #>> make_array(Utf8(\"a\"), Utf8(\"b\"))",
+            "  TableScan: test projection=[json_data]",
+        ]
+    );
+
+    let lines = logical_plan(r"explain select json_data #> array['a', 'b'] from test").await;
+    assert_eq!(
+        lines,
+        [
+            "Projection: json_get(test.json_data, List([a, b])) AS json_data #> make_array(Utf8(\"a\"), Utf8(\"b\"))",
+            "  TableScan: test projection=[json_data]",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn test_hash_long_arrow_index_or_key() {
+    // as in postgres, a path element is resolved against the value it reaches: an index
+    // for an array, a key for an object, even when the element spells an integer
+    let sql = r#"select '{"items": [{"n": "first"}, {"n": "second"}]}' #>> array['items', '1', 'n']"#;
+    let batches = run_query(sql).await.unwrap();
+    assert_eq!(display_val(batches).await, (DataType::Utf8, "second".to_string()));
+
+    let sql = r#"select '{"0": "v"}' #>> array['0']"#;
+    let batches = run_query(sql).await.unwrap();
+    assert_eq!(display_val(batches).await, (DataType::Utf8, "v".to_string()));
+
+    // a non-integer element reaching an array is null, as is an out of range index
+    let batches = run_query("select '[1, 2]' #>> array['x']").await.unwrap();
+    assert_eq!(display_val(batches).await, (DataType::Utf8, String::new()));
+
+    let batches = run_query("select '[1, 2]' #>> array['5']").await.unwrap();
+    assert_eq!(display_val(batches).await, (DataType::Utf8, String::new()));
+
+    // a negative index counts from the end, and one past the start is null
+    let batches = run_query("select '[1, 2]' #>> array['-1']").await.unwrap();
+    assert_eq!(display_val(batches).await, (DataType::Utf8, "2".to_string()));
+
+    let batches = run_query("select '[1, 2]' #>> array['-3']").await.unwrap();
+    assert_eq!(display_val(batches).await, (DataType::Utf8, String::new()));
+}
+
+#[tokio::test]
+async fn test_long_arrow_text_index() {
+    // the same rule applies to a text key which reaches an array; postgres returns null
+    // here because its text `->` only looks at objects, so this is more lenient
+    let batches = run_query("select '[1, 2]' ->> '0'").await.unwrap();
+    assert_eq!(display_val(batches).await, (DataType::Utf8, "1".to_string()));
+}
+
+#[tokio::test]
+async fn test_json_get_unsigned_index() {
+    let batches = run_query("select '[1, 2, 3]' -> arrow_cast(1, 'UInt64')")
+        .await
+        .unwrap();
+    assert_eq!(display_val(batches).await.1, "{int=2}");
+}
+
+#[tokio::test]
+async fn test_json_get_negative_index() {
+    let batches = run_query("select '[1, 2, 3]' -> -1").await.unwrap();
+    assert_eq!(display_val(batches).await.1, "{int=3}");
+
+    let batches = run_query("select '[1, 2, 3]' -> -3").await.unwrap();
+    assert_eq!(display_val(batches).await.1, "{int=1}");
+
+    let batches = run_query("select '[1, 2, 3]' -> -4").await.unwrap();
+    assert_eq!(display_val(batches).await.1, "{null=}");
+
+    let batches = run_query("select '[]' -> -1").await.unwrap();
+    assert_eq!(display_val(batches).await.1, "{null=}");
+
+    let batches = run_query(r#"select json_get_str('{"a": ["x", "y"]}', 'a', -1)"#)
+        .await
+        .unwrap();
+    assert_eq!(display_val(batches).await, (DataType::Utf8, "y".to_string()));
 }
