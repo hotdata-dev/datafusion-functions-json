@@ -58,7 +58,7 @@ SELECT id, json_col->'a' as json_col_a FROM test_table
 * [x] `json_contains(json: str, *keys: str | int) -> bool` - true if a JSON string has a specific key (used for the `?` operator)
 * [x] `json_get(json: str, *keys: str | int) -> JsonUnion` - Get a value from a JSON string by its "path"
 * [x] `json_get_str(json: str, *keys: str | int) -> str` - Get a string value from a JSON string by its "path"
-* [x] `json_get_int(json: str, *keys: str | int) -> int` - Get an integer value from a JSON string by its "path"
+* [x] `json_get_int(json: str, *keys: str | int) -> int` - Get an integer value from a JSON string by its "path", a float with an integral value such as `1.0` or `2e3` included
 * [x] `json_get_float(json: str, *keys: str | int) -> float` - Get a float value from a JSON string by its "path"
 * [x] `json_get_bool(json: str, *keys: str | int) -> bool` - Get a boolean value from a JSON string by its "path"
 * [x] `json_get_json(json: str, *keys: str | int) -> str` - Get a nested raw JSON string from a JSON string by its "path"
@@ -69,6 +69,23 @@ SELECT id, json_col->'a' as json_col_a FROM test_table
 - [x] `->` operator - alias for `json_get`
 - [x] `->>` operator - alias for `json_as_text`
 - [x] `?` operator - alias for `json_contains`
+- [x] `#>` operator - `json_get` over a path, so `a #> array['x', 'y']` is `a -> 'x' -> 'y'`
+- [x] `#>>` operator - `json_as_text` over a path, so `a #>> array['x', 'y']` is `a -> 'x' ->> 'y'`
+
+The right-hand side of a path operator is a `text[]` list expression:
+
+```sql
+select json_col #>> array['a', 'b'] from test_table;
+select json_col #>> array['a', 'b']::text[] from test_table;
+select json_col #>> $1::text[] from test_table;
+```
+
+Postgres's array literal syntax, `'{a,b}'`, is not supported. As in postgres, each element is
+a key when it reaches an object and an index when it reaches an array, so
+`array['items', '0', 'name']` walks to `items`, then element zero, then `name`. A list of
+integers is a path of indices, and a negative index counts from the end of the array. The
+`json_get*` and `json_as_text` functions accept the same list as a path, e.g.
+`json_as_text(json_col, array['a', 'b'])`.
 
 ### Notes
 Cast expressions with `json_get` are rewritten to the appropriate method, e.g.
@@ -78,8 +95,11 @@ select * from foo where json_get(attributes, 'bar')::string='ham'
 ```
 Will be rewritten to:
 ```sql
-select * from foo where json_get_str(attributes, 'bar')='ham'
+select * from foo where json_as_text(attributes, 'bar')='ham'
 ```
+
+A cast to a string type reads any JSON value as text, as `->>` does: a string gives its value without quotes, a number, boolean, object or array gives its JSON text, and a JSON `null` or a missing key gives `NULL`. So `json_get(attributes, 'count')::string` is `'42'` for `{"count": 42}`.
+Use `json_get_str` to read only JSON strings.
 
 ## TODO (maybe, if they're actually useful)
 
