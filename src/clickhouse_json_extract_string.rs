@@ -142,18 +142,18 @@ fn write_value(jiter: &mut Jiter, peek: Peek, out: &mut String) -> Result<(), Ge
     match peek {
         Peek::Object => {
             out.push('{');
-            let mut key = jiter.known_object()?.map(str::to_owned);
+            let mut key = jiter.known_object()?;
             let mut first = true;
             while let Some(k) = key {
                 if !first {
                     out.push(',');
                 }
                 first = false;
-                write_escaped(&k, out);
+                write_escaped(k, out);
                 out.push(':');
                 let child = jiter.peek()?;
                 write_value(jiter, child, out)?;
-                key = jiter.next_key()?.map(str::to_owned);
+                key = jiter.next_key()?;
             }
             out.push('}');
         }
@@ -271,7 +271,7 @@ fn write_number(n: Number, out: &mut String) {
     }
 }
 
-/// The shortest text that reads back as `f`, in plain form when `1e-7 < |f| < 1e21`, else in
+/// The shortest text that reads back as `f`, in plain form when `1e-6 <= |f| < 1e21`, else in
 /// exponent form with no `+` (`1e21`, `1e-7`).
 fn write_float(f: f64, out: &mut String) {
     if f == 0.0 {
@@ -354,6 +354,9 @@ mod tests {
             ("0.000001", "0.000001"),
             ("1.5e-6", "0.0000015"),
             ("0.0000001", "1e-7"),
+            ("5e-7", "5e-7"),
+            ("9.99e-7", "9.99e-7"),
+            ("0.00000099", "9.9e-7"),
             ("-1.25e-7", "-1.25e-7"),
             ("1e-4", "0.0001"),
             ("1e-5", "0.00001"),
