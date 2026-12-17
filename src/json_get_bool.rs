@@ -1,7 +1,7 @@
-use datafusion::arrow::array::BooleanArray;
-use datafusion::arrow::datatypes::DataType;
-use datafusion::common::Result as DataFusionResult;
-use datafusion::logical_expr::{ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility};
+use datafusion_common::arrow::array::BooleanArray;
+use datafusion_common::arrow::datatypes::DataType;
+use datafusion_common::Result as DataFusionResult;
+use datafusion_expr::{ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility};
 use jiter::Peek;
 
 use crate::common::{get_err, invoke, jiter_json_find, return_type_check, GetError, JsonPath};
@@ -10,6 +10,7 @@ use crate::common_macros::make_udf_function;
 make_udf_function!(
     JsonGetBool,
     json_get_bool,
+    json_get_bool_udf,
     json_data path,
     r#"Get an boolean value from a JSON string by its "path""#
 );
@@ -50,21 +51,18 @@ impl ScalarUDFImpl for JsonGetBool {
         &self.aliases
     }
 
-    fn placement(
-        &self,
-        args: &[datafusion::logical_expr::ExpressionPlacement],
-    ) -> datafusion::logical_expr::ExpressionPlacement {
+    fn placement(&self, args: &[datafusion_expr::ExpressionPlacement]) -> datafusion_expr::ExpressionPlacement {
         // If the first argument is a column and the remaining arguments are literals (a path)
         // then we can push this UDF down to the leaf nodes.
         if args.len() >= 2
-            && matches!(args[0], datafusion::logical_expr::ExpressionPlacement::Column)
+            && matches!(args[0], datafusion_expr::ExpressionPlacement::Column)
             && args[1..]
                 .iter()
-                .all(|arg| matches!(arg, datafusion::logical_expr::ExpressionPlacement::Literal))
+                .all(|arg| matches!(arg, datafusion_expr::ExpressionPlacement::Literal))
         {
-            datafusion::logical_expr::ExpressionPlacement::MoveTowardsLeafNodes
+            datafusion_expr::ExpressionPlacement::MoveTowardsLeafNodes
         } else {
-            datafusion::logical_expr::ExpressionPlacement::KeepInPlace
+            datafusion_expr::ExpressionPlacement::KeepInPlace
         }
     }
 }
