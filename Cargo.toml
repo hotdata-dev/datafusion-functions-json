@@ -11,12 +11,12 @@ repository = "https://github.com/datafusion-contrib/datafusion-functions-json/"
 rust-version = "1.95.0"
 
 [dependencies]
-datafusion = { version = "56", default-features = false, features = [
+datafusion-common = { version = "56", default-features = false }
+datafusion-expr = { version = "56", default-features = false, features = [
     "sql",
 ] }
 jiter = "0.17.0"
 log = "0.4"
-paste = "1"
 serde_json = "1"
 
 [dev-dependencies]
