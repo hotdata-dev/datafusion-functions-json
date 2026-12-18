@@ -65,6 +65,7 @@ SELECT id, json_col->'a' as json_col_a FROM test_table
 * [x] `json_get_array(json: str, *keys: str | int) -> array` - Get an arrow array from a JSON string by its "path"
 * [x] `json_as_text(json: str, *keys: str | int) -> str` - Get any value from a JSON string by its "path", represented as a string (used for the `->>` operator)
 * [x] `json_length(json: str, *keys: str | int) -> int` - get the length of a JSON string or array
+* [x] `clickhouse_json_extract_string(json: str, *keys: str | int) -> str` - Get any value from a JSON string by its "path" as ClickHouse's `JSONExtractString` gives it: a string unescaped, a number in ClickHouse's text (`200000.0` is `200000`, `1e-7` stays `1e-7`), an object or array as compact text with its numbers written the same way, and `''` for `null` or a missing path. The document is read up to the end of the value, so text that is not valid JSON after it does not give `''` as it does in ClickHouse.
 
 - [x] `->` operator - alias for `json_get`
 - [x] `->>` operator - alias for `json_as_text`

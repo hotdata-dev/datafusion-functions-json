@@ -3955,3 +3955,49 @@ async fn test_json_get_negative_index() {
         .unwrap();
     assert_eq!(display_val(batches).await, (DataType::Utf8, "y".to_string()));
 }
+
+#[tokio::test]
+async fn test_clickhouse_json_extract_string() {
+    let expected = [
+        "+------------------+-----+",
+        "| name             | v   |",
+        "+------------------+-----+",
+        "| object_foo       | abc |",
+        "| object_foo_array | [1] |",
+        "| object_foo_obj   | {}  |",
+        "| object_foo_null  |     |",
+        "| object_bar       |     |",
+        "| list_foo         |     |",
+        "| invalid_json     |     |",
+        "+------------------+-----+",
+    ];
+    for_all_json_datatypes(async |dt| {
+        let batches = run_query_datatype(
+            "select name, clickhouse_json_extract_string(json_data, 'foo') as v from test",
+            dt,
+        )
+        .await
+        .unwrap();
+        assert_batches_eq!(expected, &batches);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn test_clickhouse_json_extract_string_scalars() {
+    let sql = r#"select
+        clickhouse_json_extract_string('{"a": 200000.0}', 'a') as f,
+        clickhouse_json_extract_string('{"a": {"b" : [ 1E2, "x y" ]}}', 'a') as o,
+        clickhouse_json_extract_string('{"a": [10, -0.0]}', 'a', 1) as i,
+        clickhouse_json_extract_string('{"a": 1}', 'b') as m,
+        clickhouse_json_extract_string(cast(null as varchar), 'a') as n"#;
+    let batches = run_query(sql).await.unwrap();
+    let expected = [
+        "+--------+-------------------+----+---+---+",
+        "| f      | o                 | i  | m | n |",
+        "+--------+-------------------+----+---+---+",
+        "| 200000 | {\"b\":[100,\"x y\"]} | -0 |   |   |",
+        "+--------+-------------------+----+---+---+",
+    ];
+    assert_batches_eq!(expected, &batches);
+}
