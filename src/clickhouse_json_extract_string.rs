@@ -135,60 +135,85 @@ fn write_top(jiter: &mut Jiter, peek: Peek, out: &mut String) -> Result<(), GetE
     Ok(())
 }
 
+/// Deepest nesting of objects and arrays in a value `ClickHouse` writes; a deeper value gives `''`.
+const MAX_DEPTH: usize = 1000;
+
 /// Write a value inside an object or an array, or a value asked for that is not a string or `null`.
-fn write_value(jiter: &mut Jiter, peek: Peek, out: &mut String) -> Result<(), GetError> {
-    match peek {
-        Peek::Object => {
-            out.push('{');
-            let mut key = jiter.known_object()?;
-            let mut first = true;
-            while let Some(k) = key {
-                if !first {
-                    out.push(',');
+/// Nested objects and arrays are walked with a stack of their own, not by recursion, so deep
+/// input cannot overflow the thread's stack.
+fn write_value(jiter: &mut Jiter, mut peek: Peek, out: &mut String) -> Result<(), GetError> {
+    // One entry per open container: true for an object, false for an array.
+    let mut open: Vec<bool> = Vec::new();
+    loop {
+        // Write the value at `peek`, or open it when it is a non-empty object or array.
+        match peek {
+            Peek::Object | Peek::Array if open.len() >= MAX_DEPTH => return get_err!(),
+            Peek::Object => {
+                out.push('{');
+                if let Some(key) = jiter.known_object()? {
+                    write_escaped(key, out);
+                    out.push(':');
+                    open.push(true);
+                    peek = jiter.peek()?;
+                    continue;
                 }
-                first = false;
-                write_escaped(k, out);
-                out.push(':');
-                let child = jiter.peek()?;
-                write_value(jiter, child, out)?;
-                key = jiter.next_key()?;
+                out.push('}');
             }
-            out.push('}');
-        }
-        Peek::Array => {
-            out.push('[');
-            let mut item = jiter.known_array()?;
-            let mut first = true;
-            while let Some(child) = item {
-                if !first {
-                    out.push(',');
+            Peek::Array => {
+                out.push('[');
+                if let Some(child) = jiter.known_array()? {
+                    open.push(false);
+                    peek = child;
+                    continue;
                 }
-                first = false;
-                write_value(jiter, child, out)?;
-                item = jiter.array_step()?;
+                out.push(']');
             }
-            out.push(']');
-        }
-        Peek::String => {
-            let s = jiter.known_str()?;
-            write_escaped(s, out);
-        }
-        Peek::Null => {
-            jiter.known_null()?;
-            out.push_str("null");
-        }
-        Peek::True | Peek::False => {
-            let b = jiter.known_bool(peek)?;
-            out.push_str(if b { "true" } else { "false" });
-        }
-        _ => {
-            let bytes = jiter.known_number_bytes(peek)?;
-            if !write_short_decimal(bytes, out) {
-                write_number(check_number(bytes)?, out);
+            Peek::String => {
+                let s = jiter.known_str()?;
+                write_escaped(s, out);
             }
+            Peek::Null => {
+                jiter.known_null()?;
+                out.push_str("null");
+            }
+            Peek::True | Peek::False => {
+                let b = jiter.known_bool(peek)?;
+                out.push_str(if b { "true" } else { "false" });
+            }
+            _ => {
+                let bytes = jiter.known_number_bytes(peek)?;
+                if !write_short_decimal(bytes, out) {
+                    write_number(check_number(bytes)?, out);
+                }
+            }
+        }
+        // A value is complete: move to the next member of the innermost open container,
+        // closing each one that has no more.
+        loop {
+            match open.last() {
+                None => return Ok(()),
+                Some(true) => {
+                    if let Some(key) = jiter.next_key()? {
+                        out.push(',');
+                        write_escaped(key, out);
+                        out.push(':');
+                        peek = jiter.peek()?;
+                        break;
+                    }
+                    out.push('}');
+                }
+                Some(false) => {
+                    if let Some(child) = jiter.array_step()? {
+                        out.push(',');
+                        peek = child;
+                        break;
+                    }
+                    out.push(']');
+                }
+            }
+            open.pop();
         }
     }
-    Ok(())
 }
 
 /// Write an integer of up to 18 characters other than `-0` as it is, and a number with a
@@ -270,21 +295,55 @@ fn write_number(n: Number, out: &mut String) {
 }
 
 /// The shortest text that reads back as `f`, in plain form when `1e-6 <= |f| < 1e21`, else in
-/// exponent form with no `+` (`1e21`, `1e-7`).
+/// exponent form with no `+` (`1e21`, `1e-7`). When two shortest texts are equally close to `f`,
+/// the one with the even last digit, as `ClickHouse` writes it (ryu; Rust's `{}` rounds up).
 fn write_float(f: f64, out: &mut String) {
     if f == 0.0 {
         out.push_str(if f.is_sign_negative() { "-0" } else { "0" });
         return;
     }
-    let exp = format!("{f:e}");
-    let power: i32 = exp
-        .rsplit_once('e')
-        .and_then(|(_, p)| p.parse().ok())
-        .unwrap_or_default();
+    if f < 0.0 {
+        out.push('-');
+    }
+    // ryu writes `d.ddd`, `0.000ddd` or `d.ddde±N`; take its digits and the power of ten of
+    // the first one.
+    let mut buf = ryu::Buffer::new();
+    let text = buf.format_finite(f.abs());
+    let (mantissa, exp) = text.split_once('e').unwrap_or((text, "0"));
+    let exp: i32 = exp.parse().unwrap_or_default();
+    let (int, frac) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let all = format!("{int}{frac}");
+    let digits = all.trim_start_matches('0');
+    let leading = all.len() - digits.len();
+    let digits = digits.trim_end_matches('0');
+    let power = i32::try_from(int.len()).unwrap_or_default() - i32::try_from(leading).unwrap_or_default() - 1 + exp;
     if (-6..=20).contains(&power) {
-        let _ = write!(out, "{f}");
+        if power < 0 {
+            out.push_str("0.");
+            for _ in power..-1 {
+                out.push('0');
+            }
+            out.push_str(digits);
+        } else {
+            let int_len = usize::try_from(power).unwrap_or_default() + 1;
+            if digits.len() <= int_len {
+                out.push_str(digits);
+                for _ in digits.len()..int_len {
+                    out.push('0');
+                }
+            } else {
+                out.push_str(&digits[..int_len]);
+                out.push('.');
+                out.push_str(&digits[int_len..]);
+            }
+        }
     } else {
-        out.push_str(&exp);
+        out.push_str(&digits[..1]);
+        if digits.len() > 1 {
+            out.push('.');
+            out.push_str(&digits[1..]);
+        }
+        let _ = write!(out, "e{power}");
     }
 }
 
@@ -325,6 +384,42 @@ mod tests {
 
     fn k(key: &str) -> JsonPath<'_> {
         JsonPath::from(key)
+    }
+
+    /// Floats where two shortest texts are equally close: `ClickHouse` 26.3 writes the even
+    /// last digit.
+    #[test]
+    fn float_ties_take_the_even_digit() {
+        for (value, ch) in [
+            ("666231788312989.25", "666231788312989.2"),
+            ("1734567890123456.25", "1734567890123456.2"),
+            ("132393573092872.62", "132393573092872.62"),
+            ("680916710136.2812", "680916710136.2812"),
+            ("148656287264405.12", "148656287264405.12"),
+            ("-666231788312989.25", "-666231788312989.2"),
+        ] {
+            assert_eq!(
+                get(&format!(r#"{{"k":{value}}}"#), &[k("k")]).as_deref(),
+                Some(ch),
+                "{value}"
+            );
+        }
+    }
+
+    /// `ClickHouse` 26.3 writes a value nested up to 1000 levels and gives `''` for a deeper one,
+    /// however deep the path to it is. Much deeper input must not overflow the stack.
+    #[test]
+    fn nesting_deeper_than_1000_is_empty() {
+        let nested = |n: usize| format!("{}{}", "[".repeat(n), "]".repeat(n));
+        let len = |doc: String, path: &[JsonPath]| get(&doc, path).map(|s| s.len());
+        assert_eq!(len(format!(r#"{{"k":{}}}"#, nested(1000)), &[k("k")]), Some(2000));
+        assert_eq!(len(format!(r#"{{"k":{}}}"#, nested(1001)), &[k("k")]), Some(0));
+        assert_eq!(
+            len(format!(r#"{{"a":{{"k":{}}}}}"#, nested(1000)), &[k("a"), k("k")]),
+            Some(2000)
+        );
+        assert_eq!(len(nested(1001), &[JsonPath::Index(0)]), Some(2000));
+        assert_eq!(len(format!(r#"{{"k":{}}}"#, nested(100_000)), &[k("k")]), Some(0));
     }
 
     /// Values and `ClickHouse` 26.3's `JSONExtractString('{"k":<value>}', 'k')` of each.
